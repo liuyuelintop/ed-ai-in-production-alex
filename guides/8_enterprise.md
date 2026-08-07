@@ -485,14 +485,14 @@ Let's implement validation and safety checks to prevent AI errors from affecting
 
 ### Charter Agent Output Validation
 
-Add this validation code to `backend/charter/agent.py` to ensure well-formed JSON output:
+The Charter agent generates JSON visualization data. Let's add validation to ensure the output is well-formed before saving to the database.
+
+**Step 1: Add validation function to `backend/charter/agent.py`**
+
+Add this function at the top of the file (after the imports, around line 15):
 
 ```python
 import json
-import logging
-from typing import Dict, Any
-
-logger = logging.getLogger()
 
 def validate_chart_data(chart_json: str) -> tuple[bool, str, Dict[Any, Any]]:
     """
@@ -516,23 +516,16 @@ def validate_chart_data(chart_json: str) -> tuple[bool, str, Dict[Any, Any]]:
         for i, chart in enumerate(data["charts"]):
             if "type" not in chart:
                 return False, f"Chart {i} missing 'type' field", {}
-
             if "data" not in chart:
                 return False, f"Chart {i} missing 'data' field", {}
-
-            # Validate chart data is array
             if not isinstance(chart["data"], list):
                 return False, f"Chart {i} data must be an array", {}
 
-            # Validate data points have required fields based on chart type
+            # Validate data points based on chart type
             if chart["type"] == "pie":
                 for point in chart["data"]:
                     if "name" not in point or "value" not in point:
-                        return False, f"Pie chart data points must have 'name' and 'value'", {}
-            elif chart["type"] == "bar":
-                for point in chart["data"]:
-                    if "category" not in point:
-                        return False, f"Bar chart data points must have 'category'", {}
+                        return False, f"Pie chart must have 'name' and 'value'", {}
 
         return True, "", data
 
@@ -542,26 +535,51 @@ def validate_chart_data(chart_json: str) -> tuple[bool, str, Dict[Any, Any]]:
     except Exception as e:
         logger.error(f"Unexpected error validating chart data: {e}")
         return False, f"Validation error: {e}", {}
-
-# Use in your charter agent:
-async def run_charter_agent(job_id: str, task: str) -> str:
-    # ... existing agent code ...
-
-    result = await Runner.run(agent, input=task, max_turns=10)
-
-    # Validate output
-    is_valid, error_msg, parsed_data = validate_chart_data(result.final_output)
-
-    if not is_valid:
-        logger.error(f"Charter agent produced invalid output for job {job_id}: {error_msg}")
-        # Return safe fallback
-        return json.dumps({
-            "charts": [],
-            "error": "Unable to generate charts at this time"
-        })
-
-    return json.dumps(parsed_data)
 ```
+
+**Step 2: Use validation in `backend/charter/lambda_handler.py`**
+
+Import the validation function at the top of the file (line 25):
+
+```python
+from agent import create_agent, validate_chart_data
+```
+
+Then in the `run_charter_agent()` function, add validation right after parsing JSON (insert after line 89, before line 90):
+
+**Find this code around line 87-90:**
+
+```python
+                try:
+                    parsed_data = json.loads(json_str)
+                    charts = parsed_data.get('charts', [])
+                    logger.info(f"Charter: Successfully parsed JSON, found {len(charts)} charts")
+```
+
+**Add validation between lines 88 and 89:**
+
+```python
+                try:
+                    parsed_data = json.loads(json_str)
+
+                    # VALIDATION: Add this block
+                    is_valid, error_msg, validated_data = validate_chart_data(json_str)
+                    if not is_valid:
+                        logger.error(f"Charter: Validation failed - {error_msg}")
+                        return {
+                            'success': False,
+                            'message': f'Chart validation failed: {error_msg}',
+                            'charts_generated': 0,
+                            'chart_keys': []
+                        }
+                    parsed_data = validated_data  # Use validated data
+                    # END VALIDATION
+
+                    charts = parsed_data.get('charts', [])
+                    logger.info(f"Charter: Successfully parsed JSON, found {len(charts)} charts")
+```
+
+**To deploy:** Run `uv run package_docker.py` and `uv run deploy_all_lambdas.py` from the backend directory.
 
 ### Input Validation Guardrails
 
@@ -671,73 +689,120 @@ Modern Large Language Models (LLMs) and agentic systems address this concern thr
 
 ### Implementing Explainability in the Tagger Agent
 
-Let's modify the Tagger agent to include rationale for its decisions. Add this to `backend/tagger/agent.py`:
+The Tagger agent classifies financial instruments. Let's add explainability by capturing the AI's reasoning for each classification.
+
+**Step 1: Add the explainable model class to `backend/tagger/agent.py`**
+
+Add this class after the existing `InstrumentClassification` class (around line 118):
 
 ```python
-from pydantic import BaseModel, Field
-from typing import Dict
-
 class InstrumentClassificationWithRationale(BaseModel):
+    """Classification with explainable rationale - rationale MUST come first"""
+    model_config = ConfigDict(extra="forbid")
+
     # Rationale MUST come first so LLM generates reasoning before answers
     rationale: str = Field(
         description="Detailed explanation of why these classifications were chosen, including specific factors considered"
     )
 
-    asset_class: AssetClassType = Field(
-        description="Primary asset class classification"
-    )
+    symbol: str = Field(description="Ticker symbol of the instrument")
+    name: str = Field(description="Name of the instrument")
+    instrument_type: str = Field(description="Type: etf, stock, mutual_fund, bond_fund, etc.")
+    current_price: float = Field(description="Current price per share in USD", gt=0)
 
-    asset_class_allocation: Dict[str, float] = Field(
-        description="Percentage breakdown by asset class",
-        example={"equity": 100.0}
-    )
+    # Separate allocation objects (same as InstrumentClassification)
+    allocation_asset_class: AllocationBreakdown = Field(description="Asset class breakdown")
+    allocation_regions: RegionAllocation = Field(description="Regional breakdown")
+    allocation_sectors: SectorAllocation = Field(description="Sector breakdown")
 
-    region_allocation: Dict[str, float] = Field(
-        description="Percentage breakdown by geographic region",
-        example={"north_america": 70.0, "europe": 20.0, "asia_pacific": 10.0}
-    )
+    # Include all validators from InstrumentClassification
+    @field_validator("allocation_asset_class")
+    def validate_asset_class_sum(cls, v: AllocationBreakdown):
+        total = v.equity + v.fixed_income + v.real_estate + v.commodities + v.cash + v.alternatives
+        if abs(total - 100.0) > 3:
+            raise ValueError(f"Asset class allocations must sum to 100.0, got {total}")
+        return v
 
-    sector_allocation: Dict[str, float] = Field(
-        description="Percentage breakdown by sector (only for equity)",
-        example={"technology": 30.0, "healthcare": 20.0, "financial": 50.0}
-    )
+    @field_validator("allocation_regions")
+    def validate_regions_sum(cls, v: RegionAllocation):
+        total = (v.north_america + v.europe + v.asia + v.latin_america
+                 + v.africa + v.middle_east + v.oceania + v.global_ + v.international)
+        if abs(total - 100.0) > 3:
+            raise ValueError(f"Regional allocations must sum to 100.0, got {total}")
+        return v
 
-# In your tagger agent function:
-async def run_tagger_agent(instrument: dict) -> dict:
-    model = LitellmModel(model=f"bedrock/{bedrock_model}")
-
-    with trace("Classify instrument with explainability"):
-        agent = Agent(
-            name="Instrument Tagger with Explainability",
-            instructions=CLASSIFICATION_INSTRUCTIONS,
-            model=model,
-            response_format=InstrumentClassificationWithRationale
-        )
-
-        result = await Runner.run(
-            agent,
-            input=create_classification_task(instrument),
-            max_turns=1
-        )
-
-        classification = result.final_output_as(InstrumentClassificationWithRationale)
-
-        # Log the rationale for audit trail
-        logger.info(json.dumps({
-            "event": "CLASSIFICATION_RATIONALE",
-            "symbol": instrument["symbol"],
-            "rationale": classification.rationale,
-            "timestamp": datetime.utcnow().isoformat()
-        }))
-
-        # Return classification without rationale to planner
-        return {
-            "asset_class": classification.asset_class,
-            "asset_class_allocation": classification.asset_class_allocation,
-            "region_allocation": classification.region_allocation,
-            "sector_allocation": classification.sector_allocation
-        }
+    @field_validator("allocation_sectors")
+    def validate_sectors_sum(cls, v: SectorAllocation):
+        total = (v.technology + v.healthcare + v.financials + v.consumer_discretionary
+                 + v.consumer_staples + v.industrials + v.materials + v.energy
+                 + v.utilities + v.real_estate + v.communication + v.treasury
+                 + v.corporate + v.mortgage + v.government_related + v.commodities
+                 + v.diversified + v.other)
+        if abs(total - 100.0) > 3:
+            raise ValueError(f"Sector allocations must sum to 100.0, got {total}")
+        return v
 ```
+
+**Step 2: Modify the `classify_instrument()` function in `backend/tagger/agent.py`**
+
+**Change A - Update output type (line 192):**
+
+Find this line:
+
+```python
+                output_type=InstrumentClassification,  # Specify structured output type
+```
+
+Change it to:
+
+```python
+                output_type=InstrumentClassificationWithRationale,  # Get explanation with classification
+```
+
+**Change B - Add logging and conversion (replace line 226):**
+
+Find this line:
+
+```python
+            # Extract the structured output from RunResult using final_output_as
+            return result.final_output_as(InstrumentClassification)
+```
+
+Replace it with:
+
+```python
+            # Extract the structured output with rationale
+            classification_with_rationale = result.final_output_as(InstrumentClassificationWithRationale)
+
+            # Log the rationale for audit trail
+            logger.info(json.dumps({
+                "event": "CLASSIFICATION_RATIONALE",
+                "symbol": symbol,
+                "rationale": classification_with_rationale.rationale,
+                "timestamp": datetime.utcnow().isoformat()
+            }))
+
+            # Convert to regular InstrumentClassification (without rationale) for database
+            # This keeps the rationale in logs but not in the database
+            return InstrumentClassification(
+                symbol=classification_with_rationale.symbol,
+                name=classification_with_rationale.name,
+                instrument_type=classification_with_rationale.instrument_type,
+                current_price=classification_with_rationale.current_price,
+                allocation_asset_class=classification_with_rationale.allocation_asset_class,
+                allocation_regions=classification_with_rationale.allocation_regions,
+                allocation_sectors=classification_with_rationale.allocation_sectors
+            )
+```
+
+**What this does:**
+
+- Adds the explainable model with a `rationale` field (placed first so LLM reasons before classifying)
+- Changes agent output to include explanations
+- Logs the AI's reasoning to CloudWatch under "CLASSIFICATION_RATIONALE" event
+- Returns standard format to keep database schema unchanged
+
+**To deploy:** Run `uv run package_docker.py` and `uv run deploy_all_lambdas.py` from the backend directory.
 
 ### Adding Explainability to Portfolio Recommendations
 
